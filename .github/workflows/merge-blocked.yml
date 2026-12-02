@@ -1,5 +1,5 @@
 # Merger security-BLOCK brake (arbor-dotfiles#957, cw#475), in its own
-# workflow so tier-check.yml's cancel-in-progress can never cancel it
+# workflow so another workflow's cancel-in-progress can never cancel it
 # (arbor-dotfiles#1192).
 # Inlined from claude-workflows merge-blocked.yml@v1: a public repo cannot call a reusable
 # workflow in a private repo (claude-plugins#14).

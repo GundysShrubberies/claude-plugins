@@ -14,11 +14,12 @@ on:
     # `edited` re-runs the check when the PR body changes (a URL was added to it).
     types: [opened, edited, synchronize, reopened]
 
-# One in-flight check per PR: a new event cancels the prior run so the result reflects the
-# latest body (same as tier-check.yml).
+# One in-flight check per PR: a new event queues behind the running check, so a required
+# check is never cancelled (arbor-dotfiles#1192: pr-merge reads a cancelled required check
+# as CANCELLED and exits 8).
 concurrency:
   group: artifact-link-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   # Never add a job-level `if:` (a skipped newest run masks an earlier red one).

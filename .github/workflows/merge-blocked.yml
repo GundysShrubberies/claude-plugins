@@ -1,8 +1,8 @@
-# Thin caller — merger security-BLOCK brake (arbor-dotfiles#957, cw#475), in its own
+# Merger security-BLOCK brake (arbor-dotfiles#957, cw#475), in its own
 # workflow so tier-check.yml's cancel-in-progress can never cancel it
 # (arbor-dotfiles#1192).
-# All logic lives in the reusable workflow:
-#   GundysShrubberies/claude-workflows/.github/workflows/merge-blocked.yml@v1
+# Inlined from claude-workflows merge-blocked.yml@v1: a public repo cannot call a reusable
+# workflow in a private repo (claude-plugins#14).
 #
 # The required-check context is `merge-blocked / merge-blocked`; it must not change.
 # PUBLIC repo: `runner-label` is GitHub-hosted `ubuntu-latest`, never
@@ -25,10 +25,144 @@ jobs:
   # Fails while the `merge:blocked` label is present. Never add a job-level `if:`
   # (a skipped newest run masks an earlier red one).
   merge-blocked:
+    name: merge-blocked / merge-blocked
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: write
       issues: write
-    uses: GundysShrubberies/claude-workflows/.github/workflows/merge-blocked.yml@v1
-    with:
-      runner-label: '"ubuntu-latest"'
+    steps:
+      - name: Fail while merge:blocked is set
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+          ACTOR: ${{ github.event.sender.login }}
+          TRUSTED_AUTHORS: arbor-fleet[bot],ConnorGunderson
+        run: |
+          python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo "::error::python3 >= 3.11 required"; exit 1; }
+          # BEGIN merge-blocked
+          python3 -I - <<'PY'
+          """Fail while the merge:blocked label is set; print the trusted reason defanged (cw#474)."""
+
+          import json
+          import os
+          import re
+          import secrets
+          import sys
+          import urllib.error
+          import urllib.request
+          from collections.abc import Iterable, Iterator, Mapping
+          from datetime import UTC, datetime
+          from typing import Any, cast
+
+          MARKER = "<!-- merge-blocked -->"
+          LABEL = "merge:blocked"
+          MAX_REASON = 4000
+          PAGE = 100
+
+
+          class Api:
+              """Minimal GitHub REST client for one repository."""
+
+              def __init__(self, base: str, repo: str, token: str) -> None:
+                  """Remember the API base URL, the owner/repo slug and the bearer token."""
+                  self.base, self.repo, self.token = base.rstrip("/"), repo, token
+
+              def call(self, method: str, path: str, body: dict[str, str] | None = None) -> object:
+                  """Send one request and return the decoded JSON response."""
+                  data = None if body is None else json.dumps(body).encode()
+                  req = urllib.request.Request(  # noqa: S310
+                      f"{self.base}/repos/{self.repo}/{path}",
+                      data=data,
+                      method=method,
+                      headers={
+                          "Authorization": f"Bearer {self.token}",
+                          "Accept": "application/vnd.github+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                          "Content-Type": "application/json",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
+                      return json.load(resp)
+
+              def pages(self, path: str) -> Iterator[dict[str, Any]]:
+                  """Yield every item of a paginated list endpoint."""
+                  page = 1
+                  while True:
+                      sep = "&" if "?" in path else "?"
+                      batch = cast(
+                          "list[dict[str, Any]]",
+                          self.call("GET", f"{path}{sep}per_page={PAGE}&page={page}"),
+                      )
+                      yield from batch
+                      if len(batch) < PAGE:
+                          return
+                      page += 1
+
+
+          def trusted_reason(comments: Iterable[dict[str, Any]], trusted: set[str]) -> str | None:
+              """Return the body of the newest marker comment written by a trusted account, else None."""
+              found = None
+              for comment in comments:
+                  user: dict[str, Any] = comment.get("user") or {}
+                  login = str(user.get("login") or "").casefold()
+                  if login in trusted and MARKER in (comment.get("body") or ""):
+                      found = comment["body"]
+              return found
+
+
+          def render(reason: str | None, token: str) -> list[str]:
+              """Build the output lines, wrapping the untrusted reason in stop-commands."""
+              if reason is None:
+                  reason = f"(no {MARKER} comment from a trusted author found; see the merger's comment)"
+              elif len(reason) > MAX_REASON:
+                  reason = reason[:MAX_REASON] + "\n(reason truncated)"
+              return [
+                  f"::error title={LABEL}::The merger blocked this PR. Remove the {LABEL} label to override.",
+                  f"{LABEL} is set. Reason:",
+                  f"::stop-commands::{token}",
+                  reason,
+                  f"::{token}::",
+              ]
+
+
+          def record_lift(api: Api, pr: str, actor: str) -> None:
+              """Comment who lifted the label; a failed comment only warns."""
+              stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+              body = {"body": f"{LABEL} lifted by @{actor} at {stamp}. Merge gate released (cw#474)."}
+              try:
+                  api.call("POST", f"issues/{pr}/comments", body)
+              except (urllib.error.URLError, OSError) as exc:
+                  print(f"::warning::could not record who lifted {LABEL}: {exc}")
+
+
+          def main(env: Mapping[str, str] | None = None) -> int:
+              """Fail (1) while the label is set; on an unlabel event, audit who lifted it."""
+              env = os.environ if env is None else env
+              api = Api(env.get("GITHUB_API_URL") or "https://api.github.com", env["REPO"], env["GH_TOKEN"])
+              pr = env["PR"]
+              # Live labels, not the event payload: a rerun must see the label as it is now.
+              issue = cast("dict[str, Any]", api.call("GET", f"issues/{pr}"))
+              if LABEL in {label["name"] for label in issue["labels"]}:
+                  raw = env.get("TRUSTED_AUTHORS", "").split(",")
+                  trusted = {x.strip().casefold() for x in raw if x.strip()}
+                  reason = trusted_reason(api.pages(f"issues/{pr}/comments"), trusted)
+                  print("\n".join(render(reason, secrets.token_hex(16))))
+                  return 1
+              print(f"{LABEL} not set")
+              actor = env.get("ACTOR", "")
+              lifted = env.get("ACTION") == "unlabeled" and env.get("LABEL") == LABEL
+              if lifted and re.fullmatch(r"[A-Za-z0-9\[\]-]+", actor):
+                  record_lift(api, pr, actor)
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+          # END merge-blocked

@@ -1,9 +1,8 @@
-# Caller for the reusable artifact-link workflow (operator decision 2026-12-01: artifacts for
-# design work are linked in the ticket and the PR). This repo calls the pinned reusable:
-#   GundysShrubberies/claude-workflows/.github/workflows/artifact-link.yml@v1
+# Artifact-link gate (operator decision 2026-12-01: artifacts for design work are linked in
+# the ticket and the PR). Inlined from claude-workflows artifact-link.yml@v1: a public repo
+# cannot call a reusable workflow in a private repo (claude-plugins#14).
 #
-# The required-check context is `artifact-link / artifact-link` (job id below + the reusable's
-# job name); it must not change, branch protection matches it.
+# The required-check context is `artifact-link / artifact-link` (the job name below); it must not change, branch protection matches it.
 #
 # PUBLIC repo: `runner-label` is GitHub-hosted `ubuntu-latest`, never self-hosted
 # (operator decision 2026-09-28, claude-plugins#3), same as the other callers here.
@@ -24,10 +23,258 @@ concurrency:
 jobs:
   # Never add a job-level `if:` (a skipped newest run masks an earlier red one).
   artifact-link:
+    name: artifact-link / artifact-link
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       issues: read
       pull-requests: read
-    uses: GundysShrubberies/claude-workflows/.github/workflows/artifact-link.yml@v1
-    with:
-      runner-label: '"ubuntu-latest"'
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Check artifact links
+        if: github.event.pull_request.number != ''
+        run: |
+          python3 -I - <<'ARTIFACT_LINK_PY'
+          """Artifact-link gate for the artifact-link workflow: design artifacts are linked in ticket and PR.
+
+          SINGLE SOURCE OF TRUTH. Embedded verbatim into .github/workflows/artifact-link.yml's "Check
+          artifact links" step (a reusable workflow cannot fetch this file at runtime);
+          tests/static/113-artifact-link.py fails CI if the embedded copy drifts. Edit HERE first, then
+          re-paste.
+
+          An issue carries zero or more `Artifact: <https URL>` lines and at most one `Artifact: none` line,
+          outside any `<details>` block, read like design-review.yml reads `Design-refs:`. The PR body names
+          its issue on a `Closes`, `Fixes`, `Resolves` or `Refs` line (same repo or `owner/repo#N`).
+            - no linked issue: pass with a notice;
+            - rule 1: the issue has a `Design-refs:` line and no `Artifact: <URL>` line: fail;
+            - rule 2: every `Artifact: <URL>` URL must appear in the PR body (exact match, trailing slash
+              trimmed), else fail and list each missing URL;
+            - any other case passes.
+
+          Env: GH_TOKEN, REPO (owner/name), PR (number), optional GITHUB_STEP_SUMMARY, GITHUB_API_URL.
+          Exit codes: 0 pass, 1 fail or an issue/PR that could not be read, 2 usage error (argparse).
+          """
+
+          from __future__ import annotations
+
+          import argparse
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+          from typing import NamedTuple, cast
+
+          API_URL = "https://api.github.com"
+          TIMEOUT_SECONDS = 30
+          ISSUE_LINE = re.compile(r"(?im)^\s*(?:closes|fixes|resolves|refs)\s+(?:([\w.-]+/[\w.-]+))?#(\d+)")
+          DESIGN_REFS_LINE = re.compile(r"(?im)^\s*Design-refs:[ \t]*(\S.*?)\s*$")
+          ARTIFACT_LINE = re.compile(r"(?im)^[ \t]*Artifact:[ \t]*(\S.*?)\s*$")
+          DETAILS_TAG = re.compile(r"(?i)<(/?)details\b[^>]*>")
+          MARKDOWN_LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+          URL_SPLIT = re.compile(r"[\s<>()\[\]\"'`]+")
+          TRAILING_PUNCTUATION = ".,;:!?"
+          STATE_LINKED = "linked in the PR body"
+          STATE_MISSING = "missing from the PR body"
+
+
+          class Artifacts(NamedTuple):
+              """The `Artifact:` lines of an issue: its URLs in order, and whether it says `none`."""
+
+              urls: list[str]
+              has_none: bool
+
+
+          class Verdict(NamedTuple):
+              """The gate result: pass or fail, the one-line message, the issue label, each URL's state."""
+
+              is_pass: bool
+              message: str
+              label: str
+              rows: list[tuple[str, str]]
+
+
+          class FetchError(Exception):
+              """An issue or PR body could not be read from the API."""
+
+
+          def main(argv: list[str] | None = None) -> int:
+              """Read the PR body and its linked issue, judge the artifact links, report the verdict."""
+              args = parse_args(argv)
+              repo = os.environ.get("REPO", "")
+              token = os.environ.get("GH_TOKEN", "")
+              try:
+                  pr_path = f"repos/{repo}/pulls/{os.environ.get('PR', '')}"
+                  pr_body = load_body(args.pr_body_file, pr_path, token)
+                  found = linked_issue(pr_body, repo)
+                  if found is None:
+                      return finish(Verdict(True, "the PR body names no linked issue", "", []))
+                  issue_path = f"repos/{found[0]}/issues/{found[1]}"
+                  issue_body = load_body(args.issue_body_file, issue_path, token)
+              except FetchError as error:
+                  print(f"::error title=artifact-link::{error}")
+                  return 1
+              return finish(evaluate(f"{found[0]}#{found[1]}", issue_body, pr_body))
+
+
+          def parse_args(argv: list[str] | None) -> argparse.Namespace:
+              """Parse the command line; --help is the usage doc."""
+              parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+              parser.add_argument("--pr-body-file", help="read the PR body from this file, not the API")
+              parser.add_argument("--issue-body-file", help="read the issue body from this file, not the API")
+              return parser.parse_args(argv)
+
+
+          def load_body(body_file: str | None, api_path: str, token: str) -> str:
+              """Return a body from a local file when one is given, else from the API path."""
+              if body_file:
+                  return Path(body_file).read_text(encoding="utf-8")
+              return fetch_body(api_path, token)
+
+
+          def linked_issue(body: str, repo: str) -> tuple[str, int] | None:
+              """Return (owner/repo, number) of the first Closes/Fixes/Resolves/Refs reference."""
+              found = ISSUE_LINE.search(body)
+              return (found.group(1) or repo, int(found.group(2))) if found else None
+
+
+          def finish(verdict: Verdict) -> int:
+              """Print the annotation, write the job summary, and return the exit code."""
+              if verdict.is_pass:
+                  print(f"::notice title=artifact-link::{verdict.message}")
+              else:
+                  print(f"::error title=artifact-link::{verdict.message}")
+              write_summary(verdict)
+              return 0 if verdict.is_pass else 1
+
+
+          def evaluate(label: str, issue_body: str, pr_body: str) -> Verdict:
+              """Apply rule 1 and rule 2 to an issue body and the PR body."""
+              artifacts = parse_artifacts(issue_body)
+              if has_design_refs(issue_body) and not artifacts.urls:
+                  message = (
+                      f"{label} has a `Design-refs:` line but no `Artifact: <URL>` line: "
+                      f"add an `Artifact: <URL>` line to {label}"
+                  )
+                  return Verdict(False, message, label, [])
+              linked = pr_urls(pr_body)
+              rows = [
+                  (url, STATE_LINKED if url.rstrip("/") in linked else STATE_MISSING)
+                  for url in artifacts.urls
+              ]
+              if artifacts.has_none:
+                  rows.append(("Artifact: none", "declared by the issue"))
+              missing = [url for url, state in rows if state == STATE_MISSING]
+              if missing:
+                  message = f"the PR body does not link every artifact of {label}; missing: " + ", ".join(
+                      missing
+                  )
+                  return Verdict(False, message, label, rows)
+              return Verdict(True, f"artifact links of {label} are in order", label, rows)
+
+
+          def write_summary(verdict: Verdict) -> None:
+              """Write the job summary: the issue, the result, and each URL found with its state."""
+              lines = ["### artifact-link", ""]
+              if verdict.label:
+                  lines.append(f"Issue: {verdict.label}")
+              lines.append(f"Result: {'pass' if verdict.is_pass else 'fail'}: {verdict.message}")
+              lines.append("")
+              if verdict.rows:
+                  lines += ["| Artifact | State |", "| --- | --- |"]
+                  lines += [f"| {url} | {state} |" for url, state in verdict.rows]
+              else:
+                  lines.append("No `Artifact:` line found.")
+              text = "\n".join(lines) + "\n"
+              target = os.environ.get("GITHUB_STEP_SUMMARY")
+              if not target:
+                  print(text)
+                  return
+              with Path(target).open("a", encoding="utf-8") as handle:
+                  handle.write(text)
+
+
+          def fetch_body(api_path: str, token: str) -> str:
+              """Return the `body` of an issue or pull request from the GitHub API."""
+              request = urllib.request.Request(  # noqa: S310 - the base URL is https
+                  f"{os.environ.get('GITHUB_API_URL', API_URL)}/{api_path}",
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
+                      payload = cast("object", json.load(response))
+              except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+                  msg = f"could not read {api_path}: {error}"
+                  raise FetchError(msg) from error
+              if not isinstance(payload, dict):
+                  msg = f"could not read {api_path}: the reply is not a JSON object"
+                  raise FetchError(msg)
+              return str(cast("dict[str, object]", payload).get("body") or "")
+
+
+          def has_design_refs(body: str) -> bool:
+              """Say whether an issue body has a `Design-refs:` line (read as design-review.yml reads it)."""
+              return DESIGN_REFS_LINE.search(body) is not None
+
+
+          def parse_artifacts(body: str) -> Artifacts:
+              """Return the `Artifact:` URLs and the `none` flag of an issue body, details blocks ignored."""
+              urls: list[str] = []
+              has_none = False
+              for found in ARTIFACT_LINE.finditer(strip_details(body)):
+                  value = artifact_value(found.group(1))
+                  if value.lower() == "none":
+                      has_none = True
+                  elif value.startswith("https://") and value not in urls:
+                      urls.append(value)
+              return Artifacts(urls, has_none)
+
+
+          def pr_urls(body: str) -> set[str]:
+              """Return the URL-like tokens of the PR body, trailing slash and sentence dot trimmed."""
+              found: set[str] = set()
+              for token in URL_SPLIT.split(body):
+                  found.add(token.rstrip("/"))
+                  found.add(token.rstrip(TRAILING_PUNCTUATION).rstrip("/"))
+              found.discard("")
+              return found
+
+
+          def strip_details(body: str) -> str:
+              """Return the body without any `<details>` block (nested blocks and an unclosed one too)."""
+              kept: list[str] = []
+              depth = 0
+              position = 0
+              for tag in DETAILS_TAG.finditer(body):
+                  if depth == 0:
+                      kept.append(body[position : tag.start()])
+                  depth = depth + 1 if not tag.group(1) else max(depth - 1, 0)
+                  position = tag.end()
+              if depth == 0:
+                  kept.append(body[position:])
+              return "".join(kept)
+
+
+          def artifact_value(raw: str) -> str:
+              """Return the first word of an `Artifact:` value, unwrapped from a markdown link or <...>."""
+              value = raw.strip()
+              link = MARKDOWN_LINK.match(value)
+              if link:
+                  value = link.group(1).strip()
+              value = value.strip("`<>")
+              words = value.split()
+              return words[0].strip("`<>") if words else ""
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          ARTIFACT_LINK_PY

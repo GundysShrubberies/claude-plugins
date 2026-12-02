@@ -1,0 +1,32 @@
+# Caller for the reusable artifact-link workflow (operator decision 2026-12-01: artifacts for
+# design work are linked in the ticket and the PR). This repo calls the pinned reusable:
+#   GundysShrubberies/claude-workflows/.github/workflows/artifact-link.yml@v1
+#
+# The required-check context is `artifact-link / artifact-link` (job id below + the reusable's
+# job name); it must not change, branch protection matches it.
+#
+# PUBLIC repo: `runner-label` is GitHub-hosted `ubuntu-latest`, never self-hosted
+# (operator decision 2026-09-28, claude-plugins#3), same as the other callers here.
+name: Artifact link
+
+on:
+  pull_request:
+    # `edited` re-runs the check when the PR body changes (a URL was added to it).
+    types: [opened, edited, synchronize, reopened]
+
+# One in-flight check per PR: a new event cancels the prior run so the result reflects the
+# latest body (same as tier-check.yml).
+concurrency:
+  group: artifact-link-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Never add a job-level `if:` (a skipped newest run masks an earlier red one).
+  artifact-link:
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    uses: GundysShrubberies/claude-workflows/.github/workflows/artifact-link.yml@v1
+    with:
+      runner-label: '"ubuntu-latest"'
